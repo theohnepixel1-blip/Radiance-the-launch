@@ -65,6 +65,3 @@ edit(base, about_bind,
 edit(JAVA + "ModsFullscreenActivity.java",
      "setContentView(R.layout.activity_mods_fullscreen);",
      "setContentView(R.layout.activity_mods_fullscreen);\n        setActiveNavTab(R.id.nav_tab_mods);")
-edit(JAVA + "ContentManagementActivity.java",
-     "setContentView(binding.getRoot());",
-     "setContentView(binding.getRoot());\n        setActiveNavTab(R.id.nav_tab_content);")
