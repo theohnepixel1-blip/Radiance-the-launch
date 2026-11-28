@@ -50,11 +50,4 @@
         </FrameLayout>
     </FrameLayout>
 </LinearLayout>
-com.google.android.material.button.MaterialButton android:layout_width="wrap_content" android:layout_height="36dp" android:id="@+id/empty_state_action" style="@style/Widget.Levi.Button.Secondary" android:minHeight="36dp" android:textSize="12sp" android:paddingStart="12dp" android:paddingEnd="12dp" android:layout_marginTop="10dp" android:visibility="gone" android:text="@string/content_ui_clear_search" />
-            </LinearLayout>
-        </ScrollView>
-        <FrameLayout android:layout_width="match_parent" android:layout_height="match_parent" android:id="@+id/loading_overlay" android:clickable="true" android:focusable="false" android:visibility="gone">
-            <ProgressBar android:layout_width="32dp" android:layout_height="32dp" android:id="@+id/loading_progress" android:layout_gravity="center" android:indeterminate="true" />
-        </FrameLayout>
-    </FrameLayout>
-</LinearLayout>
+                        
