@@ -18,7 +18,6 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.core.app.ActivityOptionsCompat;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.annotation.NonNull;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -30,6 +29,7 @@ import com.google.android.material.button.MaterialButton;
 import org.levimc.launcher.ui.dialogs.LauncherDialogBuilder;
 
 import org.levimc.launcher.R;
+import org.levimc.launcher.core.content.ContentImporter;
 import org.levimc.launcher.core.content.ContentManager;
 import org.levimc.launcher.core.content.ResourcePackItem;
 import org.levimc.launcher.core.content.ResourcePackManager;
@@ -37,6 +37,8 @@ import org.levimc.launcher.core.content.ServerItem;
 import org.levimc.launcher.core.content.StructureExtractor;
 import org.levimc.launcher.core.content.WorldItem;
 import org.levimc.launcher.core.content.WorldManager;
+import org.levimc.launcher.core.minecraft.MinecraftImportIntents;
+import org.levimc.launcher.core.minecraft.MinecraftLauncher;
 import org.levimc.launcher.core.versions.GameVersion;
 import org.levimc.launcher.core.versions.VersionManager;
 import org.levimc.launcher.settings.FeatureSettings;
@@ -46,7 +48,9 @@ import org.levimc.launcher.ui.adapter.WorldsAdapter;
 import org.levimc.launcher.ui.animation.DynamicAnim;
 import org.levimc.launcher.ui.dialogs.CustomAlertDialog;
 import org.levimc.launcher.util.LauncherStorage;
+import org.levimc.launcher.util.StorageAccess;
 import org.levimc.launcher.ui.widget.ContentStorageSelector;
+import org.levimc.launcher.ui.widget.SegmentedControl;
 import org.levimc.launcher.ui.widget.LauncherPopup;
 import org.levimc.launcher.ui.widget.UiKit;
 
@@ -63,6 +67,8 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 public class ContentListActivity extends BaseActivity {
@@ -83,6 +89,7 @@ public class ContentListActivity extends BaseActivity {
 
     private ContentListViews binding;
     private ContentManager contentManager;
+    private ContentImporter contentImporter;
     private VersionManager versionManager;
     private int contentType;
     private File worldsDirectory;
@@ -97,7 +104,7 @@ public class ContentListActivity extends BaseActivity {
     private String pendingScreenshotPath;
     private ActivityResultLauncher<Intent> exportLauncher;
     private ActivityResultLauncher<Intent> exportPackLauncher;
-    private ActivityResultLauncher<Intent> customFlatWorldLauncher;
+    private ActivityResultLauncher<Intent> importLauncher;
     private ActivityResultLauncher<Intent> structureExportLauncher;
     private ActivityResultLauncher<Intent> batchExportFolderLauncher;
     private WorldItem pendingExportWorld;
@@ -108,6 +115,11 @@ public class ContentListActivity extends BaseActivity {
     private List<WorldItem> pendingBatchWorlds = new ArrayList<>();
     private List<ResourcePackItem> pendingBatchPacks = new ArrayList<>();
     private boolean skipInitialResumeRefresh = true;
+
+    private GameVersion importTarget;
+    private FeatureSettings.StorageType importStorageType;
+    private boolean importWithMinecraft;
+    private final ExecutorService minecraftImportExecutor = Executors.newSingleThreadExecutor();
 
     private List<WorldItem> allWorlds = new ArrayList<>();
     private List<ResourcePackItem> allPacks = new ArrayList<>();
@@ -142,6 +154,7 @@ public class ContentListActivity extends BaseActivity {
 
         contentType = getIntent().getIntExtra(EXTRA_CONTENT_TYPE, TYPE_WORLDS);
         contentManager = ContentManager.getInstance(this);
+        contentImporter = new ContentImporter(this);
         versionManager = VersionManager.get(this);
         
         String storageTypeStr = getIntent().getStringExtra(EXTRA_CURRENT_STORAGE_TYPE);
@@ -156,6 +169,9 @@ public class ContentListActivity extends BaseActivity {
         if (savedInstanceState != null) {
             pendingScreenshotPath = savedInstanceState.getString("pending_screenshot_path");
             currentStorageType = parseStorageType(savedInstanceState.getString("content_storage_type", currentStorageType.name()));
+            importTarget = savedInstanceState.getParcelable("content_import_target");
+            importStorageType = parseStorageType(savedInstanceState.getString("content_import_storage", "INTERNAL"));
+            importWithMinecraft = savedInstanceState.getBoolean("content_import_minecraft", false);
         }
         setupActivityResultLaunchers();
         setupUI();
@@ -201,11 +217,27 @@ public class ContentListActivity extends BaseActivity {
             }
         );
 
-        customFlatWorldLauncher = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(),
-            result -> {
-            }
-        );
+        importLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(), result -> {
+                    GameVersion target = importTarget;
+                    FeatureSettings.StorageType storage = importStorageType;
+                    boolean useMinecraft = importWithMinecraft;
+                    importTarget = null;
+                    if (result.getResultCode() != RESULT_OK || result.getData() == null || target == null) return;
+                    Intent data = result.getData();
+                    List<Uri> uris = StorageAccess.selectedUris(data);
+                    for (Uri uri : uris) StorageAccess.retainReadPermission(this, data, uri);
+                    if (uris.isEmpty()) return;
+                    if (useMinecraft) {
+                        if (uris.size() != 1) {
+                            Toast.makeText(this, R.string.content_import_single_file, Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        launchMinecraftImport(uris.get(0), target);
+                    } else {
+                        handleImport(uris, target, storage);
+                    }
+                });
 
         structureExportLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
@@ -229,6 +261,161 @@ public class ContentListActivity extends BaseActivity {
                     if (treeUri != null) {
                         int flags = result.getData().getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                         try {
+                            getContentResolver().takePersistableUriPermission(treeUri, flags);
+                        } catch (Exception ignored) {
+                        }
+                        if (!pendingBatchWorlds.isEmpty()) {
+                            List<WorldItem> items = new ArrayList<>(pendingBatchWorlds);
+                            pendingBatchWorlds.clear();
+                            new Thread(() -> exportWorldBatch(treeUri, items, 0, 0, 0, new HashSet<>())).start();
+                        } else if (!pendingBatchPacks.isEmpty()) {
+                            List<ResourcePackItem> items = new ArrayList<>(pendingBatchPacks);
+                            pendingBatchPacks.clear();
+                            new Thread(() -> exportPackBatch(treeUri, items, 0, 0, 0, new HashSet<>())).start();
+                        }
+                    }
+                } else {
+                    pendingBatchWorlds.clear();
+                    pendingBatchPacks.clear();
+                }
+            }
+        );
+
+        structureExtractor = new StructureExtractor(this);
+    }
+
+    private void setupUI() {
+        String worldsPath = getIntent().getStringExtra(EXTRA_WORLDS_DIRECTORY);
+        if (worldsPath != null) {
+            worldsDirectory = new File(worldsPath);
+        } else {
+            worldsDirectory = getWorldsDirectoryForType(currentStorageType);
+        }
+
+        configureContentDirectories();
+
+        if (contentType == TYPE_SERVERS) contentType = TYPE_WORLDS;
+        setupCategoryBar();
+        applyCategoryChrome();
+
+        binding.selectButton.setOnClickListener(v -> enterSelectionMode());
+        binding.selectionCancelButton.setOnClickListener(v -> exitSelectionMode());
+        UiKit.applyPrimary(binding.importContentButton);
+        binding.importContentButton.setOnClickListener(v -> showImportMethods());
+        binding.editOptionsButton.setOnClickListener(v -> openOptionsEditor());
+        binding.emptyStateAction.setOnClickListener(v -> binding.searchEditText.setText(""));
+        binding.storageValue.setOnClickListener(v -> ContentStorageSelector.show(
+                binding.storageValue, versionManager.getSelectedVersion(), currentStorageType, type -> {
+                    exitSelectionMode();
+                    currentStorageType = type;
+                    getSharedPreferences("content_management", MODE_PRIVATE).edit()
+                            .putString("storage_type", type.name()).apply();
+                    worldsDirectory = getWorldsDirectoryForType(type);
+                    configureContentDirectories();
+                    updateInfoStrip();
+                    binding.contentRecyclerView.stopScroll();
+                    binding.contentRecyclerView.scrollToPosition(0);
+                    loadContent();
+                }));
+        binding.sortButton.setOnClickListener(v -> showSortMenu());
+        binding.selectAllButton.setOnClickListener(v -> selectAllVisible());
+        binding.batchExportButton.setOnClickListener(v -> startBatchExport());
+        binding.batchTransferButton.setOnClickListener(v -> showBatchTransferDialog());
+        binding.batchDeleteButton.setOnClickListener(v -> showBatchDeleteDialog());
+
+        setupSearchFilter();
+        loadSortPreference();
+        updateSortLabel();
+        updateInfoStrip();
+        updateSelectionToolbar();
+    }
+
+    /** Instance name without the " (version)" suffix that display names carry. */
+    private static String instanceName(GameVersion version) {
+        String name = version.displayName != null && !version.displayName.isEmpty()
+                ? version.displayName : version.directoryName;
+        if (name == null) return "";
+        String suffix = version.versionCode != null ? " (" + version.versionCode + ")" : null;
+        if (suffix != null && name.endsWith(suffix) && name.length() > suffix.length()) {
+            name = name.substring(0, name.length() - suffix.length());
+        }
+        return name;
+    }
+
+    private void updateInfoStrip() {
+        GameVersion version = versionManager.getSelectedVersion();
+        binding.stripInstanceValue.setText(version != null
+                ? instanceName(version) : getString(R.string.not_found_version));
+        FeatureSettings.StorageType type = currentStorageType;
+        if (version != null) type = LauncherStorage.normalizeContentStorageType(type, version.versionIsolation);
+        String label = ContentStorageSelector.label(this, type);
+        binding.storageValue.setText(label);
+        binding.storageValue.setContentDescription(getString(R.string.content_ui_storage_location) + ": " + label);
+    }
+
+    private void showImportMethods() {
+        new LauncherPopup(binding.importContentButton).width(360)
+                .section(getString(R.string.import_content))
+                .action(1, getString(R.string.content_import_here), getString(R.string.content_import_here_hint), R.drawable.ic_qa_import)
+                .action(2, getString(R.string.content_import_minecraft), getString(R.string.content_import_minecraft_hint), R.drawable.ic_nav_launch)
+                .onSelect(id -> startImport(id == 2)).show();
+    }
+
+    private void startImport(boolean useMinecraft) {
+        importTarget = versionManager.getSelectedVersion();
+        if (importTarget == null) {
+            Toast.makeText(this, R.string.not_found_version, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        importStorageType = LauncherStorage.normalizeContentStorageType(currentStorageType, importTarget.versionIsolation);
+        importWithMinecraft = useMinecraft;
+        importLauncher.launch(StorageAccess.downloadsPicker(!useMinecraft));
+    }
+
+    private void launchMinecraftImport(Uri source, GameVersion target) {
+        showProgressDialog(getString(R.string.content_import_preparing));
+        minecraftImportExecutor.execute(() -> {
+            try {
+                Intent gameIntent = MinecraftImportIntents.prepareContentImport(this, source);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    hideProgressDialog();
+                    if (!MinecraftImportIntents.forwardToRunningMinecraft(this, gameIntent)) {
+                        new MinecraftLauncher(this).launch(gameIntent, target);
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    hideProgressDialog();
+                    Toast.makeText(this, getString(R.string.content_import_failed, error.getMessage()), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void handleImport(List<Uri> uris, GameVersion currentVersion, FeatureSettings.StorageType storageType) {
+        if (currentVersion == null) {
+            Toast.makeText(this, R.string.not_found_version, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        FeatureSettings.StorageType resolved = LauncherStorage.normalizeContentStorageType(storageType, currentVersion.versionIsolation);
+        File root = LauncherStorage.getContentGameDataDir(this, currentVersion.getStorageProfileId(), resolved);
+        File worldsDir = new File(root, "minecraftWorlds");
+        File resourcePacksDir = new File(root, "resource_packs");
+        File behaviorPacksDir = new File(root, "behavior_packs");
+        File skinPacksDir = new File(root, "skin_packs");
+
+        showProgressDialog(getString(R.string.importing_content));
+
+        contentImporter.importContent(uris, resourcePacksDir, behaviorPacksDir, skinPacksDir, worldsDir,
+            new ContentImporter.ImportCallback() {
+                @Override
+                public void onSuccess(String message) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            contentManager.refreshContent();                    try {
                             getContentResolver().takePersistableUriPermission(treeUri, flags);
                         } catch (Exception ignored) {
                         }
